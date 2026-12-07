@@ -6047,7 +6047,7 @@ HOOK_EXPORT int _ZN3dio11CQNXSoundIFINS_16ObjectLockPolicyILNS_6CMutex10en_mutex
 }
 
 
-/* ---- three-argument ABI (CN K1004, and any dio build without the enums) -------------------
+/* ---- three-argument ABI (CN K1004; older dio builds lack the two enums) ------------------
  *
  * Older dio builds export the same method with three arguments only: the encryption and codec
  * enums do not exist there, so the mangled name ends at "Ejjj" and the five-argument
