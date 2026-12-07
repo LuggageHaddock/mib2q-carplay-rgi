@@ -127,7 +127,7 @@ jobs:
           cat libcarplay_hook.so.sha256
 
       - name: Upload hook
-        if: success()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: cn-k1004-hook
