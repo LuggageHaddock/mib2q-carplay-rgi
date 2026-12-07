@@ -21,8 +21,8 @@ env:
   TOOLCHAIN_REPO: luka-dev/qnx65-armv7-toolchain
   TOOLCHAIN_TAG: gcc4.9.4+gas2.19-gcc8.5+gas2.38-go1.26.4-rust2026-07-21
   # 4.9 is enough: the hook builds with -std=c++11 + gnu99.
-  TOOLCHAIN_SPEC: "4.9"
-  IMG: qnx65-armv7-toolchain:4.9
+  TOOLCHAIN_SPEC: "8.5"
+  IMG: qnx65-armv7-toolchain:8.5
 
 jobs:
   toolchain:
@@ -50,7 +50,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/toolchain-image.tar
-          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v3
+          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v4
+
+      - name: Disk and docker diagnostics
+        run: |
+          df -h /
+          docker info | head -30
+          free -h || true
 
       - name: Build toolchain image
         if: steps.cache.outputs.cache-hit != 'true'
@@ -59,7 +65,7 @@ jobs:
           set -o pipefail
           docker build --platform=linux/amd64 --progress=plain \
             --target base-env \
-            --build-arg BASE=base-4.9 \
+            --build-arg BASE=base-8.5 \
             -t "$IMG" . 2>&1 | tee /tmp/toolchain-build.log
           docker image ls
           docker save "$IMG" -o /tmp/toolchain-image.tar
@@ -104,7 +110,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/toolchain-image.tar
-          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v3
+          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v4
 
       - name: Load toolchain image
         run: |
