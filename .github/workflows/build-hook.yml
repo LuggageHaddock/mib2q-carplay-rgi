@@ -10,7 +10,7 @@ name: Build QNX hook
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, cn-k1004-wireless ]
     paths:
       - 'hook/**'
       - 'scripts/**'
