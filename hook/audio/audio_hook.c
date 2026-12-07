@@ -6046,6 +6046,76 @@ HOOK_EXPORT int _ZN3dio11CQNXSoundIFINS_16ObjectLockPolicyILNS_6CMutex10en_mutex
     return spa_create_metadata_common(real, "locked", self, ch, bits, rate, enc, codec);
 }
 
+
+/* ---- three-argument ABI (CN K1004, and any dio build without the enums) -------------------
+ *
+ * Older dio builds export the same method with three arguments only: the encryption and codec
+ * enums do not exist there, so the mangled name ends at "Ejjj" and the five-argument
+ * interposers above never match it.  The SAD header then keeps the stock stereo mask
+ * (asad=0xc0 / sample_width=0x10) while CSD is built six-wide, and the amplifier reads only
+ * the first two channels.  Measured: US P5087 and ER P5092 use the five-argument form, CN
+ * K1004 uses three.  The widening gate is deliberately identical to the five-argument path so
+ * the two ABIs cannot drift apart. */
+typedef int (*spa_create_meta3_t)(void *, uint32_t, uint32_t, uint32_t);
+
+static int spa_create_metadata_common3(spa_create_meta3_t real, const char *which,
+                                       void *self, uint32_t channels, uint32_t bits,
+                                       uint32_t rate)
+{
+    unsigned want = spa_audio_requested_output_channels();
+    uint32_t forcedCh = channels, forcedBits = bits;
+
+    /* Params widening is limited to the tracked 48-kHz media sink. A global
+     * AUDIO_SPATIAL flag is not evidence that a 44.1-kHz AAC or voice device
+     * became PCM6. Its SAD must keep the actual stock geometry. */
+    pthread_mutex_lock(&spa_pcm_sink.lock);
+    if(rate!=SPA_SR || !spa_pcm_sink.handle ||
+       spa_pcm_sink.paramsState!=SPA_PCM_PARAMS_READY ||
+       !spa_pcm_sink.expandedParams || spa_pcm_sink.outputChannels!=want ||
+       spa_pcm_sink.sourceChannels!=channels)
+        want=0;
+    pthread_mutex_unlock(&spa_pcm_sink.lock);
+
+    if (want) {
+        forcedCh   = want;
+        forcedBits = 24u;
+    }
+    if (forcedCh != channels || forcedBits != bits)
+        LOG_WARN(LOG_MODULE,
+                 "createMetadata3(%s): announcing %uch/%ubit instead of %uch/%ubit "
+                 "at %u Hz -- the SAD header is what the MOST side reads",
+                 which, (unsigned)forcedCh, (unsigned)forcedBits,
+                 (unsigned)channels, (unsigned)bits, (unsigned)rate);
+    else
+        LOG_INFO(LOG_MODULE, "createMetadata3(%s): %uch/%ubit/%uHz unchanged",
+                 which, (unsigned)channels, (unsigned)bits, (unsigned)rate);
+    return real(self, forcedCh, forcedBits, rate);
+}
+
+#define SPA_CREATE_META3_SYM_ST \
+    "_ZN3dio11CQNXSoundIFINS_18SingleThreadPolicyEE14createMetadataEjjj"
+#define SPA_CREATE_META3_SYM_OL \
+    "_ZN3dio11CQNXSoundIFINS_16ObjectLockPolicyILNS_6CMutex10en_mutex_tE2ELNS_14en_lock_type_tE0EEEE14createMetadataEjjj"
+
+HOOK_EXPORT int _ZN3dio11CQNXSoundIFINS_18SingleThreadPolicyEE14createMetadataEjjj(
+        void *self, uint32_t ch, uint32_t bits, uint32_t rate)
+{
+    static spa_create_meta3_t real;
+    if (!real) real = (spa_create_meta3_t)dlsym(RTLD_NEXT, SPA_CREATE_META3_SYM_ST);
+    if (!real) return 0;
+    return spa_create_metadata_common3(real, "single", self, ch, bits, rate);
+}
+
+HOOK_EXPORT int _ZN3dio11CQNXSoundIFINS_16ObjectLockPolicyILNS_6CMutex10en_mutex_tE2ELNS_14en_lock_type_tE0EEEE14createMetadataEjjj(
+        void *self, uint32_t ch, uint32_t bits, uint32_t rate)
+{
+    static spa_create_meta3_t real;
+    if (!real) real = (spa_create_meta3_t)dlsym(RTLD_NEXT, SPA_CREATE_META3_SYM_OL);
+    if (!real) return 0;
+    return spa_create_metadata_common3(real, "locked", self, ch, bits, rate);
+}
+
+
 static void spa_pcm_sink_reset_stock_counters_locked(void)
 {
     spa_pcm_sink.writes = 0;
