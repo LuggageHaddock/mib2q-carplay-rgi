@@ -137,6 +137,28 @@ jobs:
             src/build/unprotected/libcarplay_hook.so.sha256
           if-no-files-found: error
 
+      # The installed release shipped libcarplay_apac.so = 6a3adc78... and its
+      # .comment says GCC 8.5.0.  Nothing in the APAC build carries a build
+      # stamp or a git revision, so the same tree, flags and image must
+      # reproduce it byte for byte.  A match proves the source tree, the
+      # toolchain and the flag set are the author's, which is what makes the
+      # new hook differ from the shipped one by the audio patch alone.
+      # This runs after the upload on purpose: if it fails, the artifact is
+      # still there to inspect.
+      - name: Check the build reproduces the release
+        working-directory: src
+        run: |
+          want=6a3adc78a9ae2374d5419465117b083e2cafcb450288d3f6f20fbf5f98e2f7be
+          got=$(sha256sum build/unprotected/libcarplay_apac.so | cut -d' ' -f1)
+          echo "release libcarplay_apac.so  $want"
+          echo "this build                 $got"
+          if [ "$want" = "$got" ]; then
+            echo "MATCH: source tree, toolchain and flags are the author's"
+          else
+            echo "::error::libcarplay_apac.so differs from the installed release - the toolchain or flags are not the author's, do not flash this hook"
+            exit 1
+          fi
+
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v4
