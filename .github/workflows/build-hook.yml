@@ -1,15 +1,16 @@
 name: Build QNX hook
 
 # Compiles libcarplay_hook.so for QNX 6.5 armle-v7 on a native x86_64 runner.
-# The QNX toolchain image has to be built from source first (there are no
-# prebuilt images), which is the slow part; it is cached across runs.
+# The QNX toolchain image is built from source once and cached; there are no
+# prebuilt images upstream.
 #
-# Artifacts: build/unprotected/libcarplay_hook.so and the SHA-256 next to it.
+# Every heavy step tees to a log, and a failed job still uploads those logs, so
+# a red X is always diagnosable without rerunning under guesswork.
 
 on:
   workflow_dispatch:
   push:
-    branches: [ cn-k1004-createMetadata ]
+    branches: [ main, cn-k1004-createMetadata ]
     paths:
       - 'hook/**'
       - 'scripts/**'
@@ -19,21 +20,26 @@ on:
 env:
   TOOLCHAIN_REPO: luka-dev/qnx65-armv7-toolchain
   TOOLCHAIN_TAG: gcc4.9.4+gas2.19-gcc8.5+gas2.38-go1.26.4-rust2026-07-21
-  # 4.9 is enough: the hook is built with -std=c++11 + gnu99.
-  TOOLCHAIN_SPEC: "4.9"
+  # 4.9 is enough: the hook builds with -std=c++11 + gnu99.
+  TOOLCHAIN_SPEC: "8.5"
+  IMG: qnx65-armv7-toolchain:8.5
 
 jobs:
   toolchain:
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     steps:
       - name: Free disk space
         run: |
+          df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
                       /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean || true
+          docker system prune -af || true
           df -h /
 
       - name: Checkout toolchain
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ${{ env.TOOLCHAIN_REPO }}
           ref: ${{ env.TOOLCHAIN_TAG }}
@@ -44,15 +50,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/toolchain-image.tar
-          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}
+          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v4
 
-      - name: Build toolchain image (only when not cached)
+      - name: Disk and docker diagnostics
+        run: |
+          df -h /
+          docker info | head -30
+          free -h || true
+
+      - name: Build toolchain image
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: toolchain
         run: |
-          docker build --platform=linux/amd64 --target base-env \
-            --build-arg BASE=base-4.9 -t qnx65-armv7-toolchain:4.9 .
-          docker save qnx65-armv7-toolchain:4.9 -o /tmp/toolchain-image.tar
+          set -o pipefail
+          docker build --platform=linux/amd64 --progress=plain \
+            --target base-env \
+            --build-arg BASE=base-8.5 \
+            -t "$IMG" . 2>&1 | tee /tmp/toolchain-build.log
+          docker image ls
+          docker save "$IMG" -o /tmp/toolchain-image.tar
           ls -lh /tmp/toolchain-image.tar
 
       - name: Load cached toolchain image
@@ -63,55 +79,73 @@ jobs:
 
       - name: Smoke-test the compiler
         run: |
-          docker run --rm --platform=linux/amd64 qnx65-armv7-toolchain:4.9 \
-            bash -c 'arm-unknown-nto-qnx6.5.0eabi-gcc --version | head -1; \
-                     arm-unknown-nto-qnx6.5.0eabi-g++ --version | head -1'
+          set -o pipefail
+          docker run --rm --platform=linux/amd64 "$IMG" bash -c '
+            arm-unknown-nto-qnx6.5.0eabi-gcc --version | head -1
+            arm-unknown-nto-qnx6.5.0eabi-g++ --version | head -1
+          ' 2>&1 | tee -a /tmp/toolchain-build.log
+
+      - name: Upload toolchain log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-build-log
+          path: /tmp/toolchain-build.log
+          if-no-files-found: ignore
 
   build:
     needs: toolchain
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Free disk space
         run: |
+          df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
                       /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          docker system prune -af || true
           df -h /
 
       - name: Restore toolchain image cache
         uses: actions/cache@v4
         with:
           path: /tmp/toolchain-image.tar
-          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}
+          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v4
 
       - name: Load toolchain image
-        run: docker load -i /tmp/toolchain-image.tar
+        run: |
+          docker load -i /tmp/toolchain-image.tar
+          docker image ls
 
       - name: Checkout this repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build libcarplay_hook.so
         run: |
-          chmod +x scripts/build_hook.sh
-          ./scripts/build_hook.sh
+          set -o pipefail
+          chmod +x scripts/build_hook.sh scripts/build_hook_common.sh
+          ./scripts/build_hook.sh 2>&1 | tee /tmp/hook-build.log
 
       - name: Show what was built
+        if: always()
         run: |
-          ls -l build/unprotected/
-          file build/unprotected/libcarplay_hook.so || true
+          ls -l build/unprotected/ 2>/dev/null || echo "(no output dir)"
+          file build/unprotected/libcarplay_hook.so 2>/dev/null || true
+          df -h /
 
       - name: Verify the 3-argument interposer is present
         run: |
           SO=build/unprotected/libcarplay_hook.so
+          test -f "$SO" || { echo "ERROR: $SO was not produced"; exit 1; }
           echo "=== createMetadata symbols in the built hook ==="
-          nm -D "$SO" | grep -i createMetadata || true
+          nm -D "$SO" | grep -i createMetadata | tee /tmp/symbols.txt || true
           echo
-          echo "=== required: the K1004 3-arg names must be there ==="
           for sym in \
             _ZN3dio11CQNXSoundIFINS_18SingleThreadPolicyEE14createMetadataEjjj \
             _ZN3dio11CQNXSoundIFINS_16ObjectLockPolicyILNS_6CMutex10en_mutex_tE2ELNS_14en_lock_type_tE0EEEE14createMetadataEjjj
           do
-            if nm -D "$SO" | grep -qx ".* T $sym"; then
-              echo "  OK   $sym"
+            if grep -q " T $sym\$" /tmp/symbols.txt; then
+              echo "  OK      $sym"
             else
               echo "  MISSING $sym"
               exit 1
@@ -123,7 +157,8 @@ jobs:
           cd build/unprotected
           sha256sum libcarplay_hook.so | tee libcarplay_hook.so.sha256
 
-      - name: Upload artifact
+      - name: Upload hook
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: libcarplay_hook-cn-k1004
@@ -131,3 +166,11 @@ jobs:
             build/unprotected/libcarplay_hook.so
             build/unprotected/libcarplay_hook.so.sha256
           if-no-files-found: error
+
+      - name: Upload hook build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hook-build-log
+          path: /tmp/hook-build.log
+          if-no-files-found: ignore
