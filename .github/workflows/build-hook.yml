@@ -17,6 +17,10 @@ on:
       - 'apac_decoder/**'
       - '.github/workflows/build-hook.yml'
 
+permissions:
+  contents: read
+  issues: write
+
 env:
   TOOLCHAIN_REPO: luka-dev/qnx65-armv7-toolchain
   TOOLCHAIN_TAG: gcc4.9.4+gas2.19-gcc8.5+gas2.38-go1.26.4-rust2026-07-21
@@ -110,6 +114,34 @@ jobs:
             arm-unknown-nto-qnx6.5.0eabi-gcc --version | head -1
             arm-unknown-nto-qnx6.5.0eabi-g++ --version | head -1
           ' 2>&1 | tee -a /tmp/toolchain-build.log
+
+
+      - name: Report failure to an issue (readable without auth)
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let log = '';
+            for (const f of ['/tmp/apt-diagnose.log', '/tmp/toolchain-build.log']) {
+              try { log += fs.readFileSync(f, 'utf8'); } catch (e) {}
+            }
+            // Keep the tail; the error is always at the end.
+            const lines = log.split('\n');
+            const tail = lines.slice(-200).join('\n');
+            const body = [
+              'Automated report from the QNX hook build workflow.',
+              '',
+              '```',
+              tail || '(no log captured)',
+              '```',
+            ].join('\n');
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Build failure: ${context.workflow} #${context.runNumber}`,
+              body,
+            });
 
       - name: Upload toolchain log
         if: always()
