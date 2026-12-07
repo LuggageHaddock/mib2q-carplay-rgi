@@ -1,44 +1,40 @@
 name: Build QNX hook
 
 # Compiles libcarplay_hook.so for QNX 6.5 armle-v7 on a native x86_64 runner.
-# The QNX toolchain image is built from source once and cached; there are no
-# prebuilt images upstream.
 #
-# Every heavy step tees to a log, and a failed job still uploads those logs, so
-# a red X is always diagnosable without rerunning under guesswork.
+# One job on purpose: the QNX toolchain image is 4-6 GB, and shipping it
+# between jobs means docker save + actions/cache, where the cache cap is 10 GB
+# per repository and docker save writes an uncompressed tar. Building the
+# toolchain and the hook in the same job sidesteps both.
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, cn-k1004-createMetadata ]
+    branches: [ main ]
     paths:
       - 'hook/**'
       - 'scripts/**'
       - 'apac_decoder/**'
       - '.github/workflows/build-hook.yml'
 
-permissions:
-  contents: read
-
 env:
   TOOLCHAIN_REPO: luka-dev/qnx65-armv7-toolchain
   TOOLCHAIN_TAG: gcc4.9.4+gas2.19-gcc8.5+gas2.38-go1.26.4-rust2026-07-21
-  # 4.9 is enough: the hook builds with -std=c++11 + gnu99.
-  TOOLCHAIN_SPEC: "8.5"
+  QNX_TOOLCHAIN_VARIANT: "8.5"
   IMG: qnx65-armv7-toolchain:8.5
 
 jobs:
-  toolchain:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - name: Free disk space
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+                      /usr/share/swift /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           sudo apt-get clean || true
-          docker system prune -af || true
+          docker system prune -af --volumes || true
           df -h /
 
       - name: Checkout toolchain
@@ -48,71 +44,31 @@ jobs:
           ref: ${{ env.TOOLCHAIN_TAG }}
           path: toolchain
 
-      - name: Restore toolchain image cache
-        id: cache
-        uses: actions/cache@v4
+      - name: Checkout this repository
+        uses: actions/checkout@v5
         with:
-          path: /tmp/toolchain-image.tar
-          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v4
+          path: src
 
-      - name: Disk and docker diagnostics
-        run: |
-          df -h /
-          docker info | head -30
-          free -h || true
-
-
-      - name: Make the toolchain image build tolerant of stale snapshot signatures
+      - name: Patch the toolchain Dockerfile for the pinned snapshot
         working-directory: toolchain
         run: |
           set -e
-          # snapshot.debian.org serves bullseye from an archive snapshot whose
-          # InRelease is signed by the historical archive key.  Depending on the
-          # debian-archive-keyring version inside the pinned base image that key
-          # can look expired or unknown, and apt-get then exits 100 before it
-          # ever considers whether the packages exist.  The packages themselves
-          # are checksum-verified, so relaxing only the signature policy is safe
-          # here; the pinned snapshot date is what provides reproducibility.
-          sed -i 's|apt-get update &&|apt-get -o Acquire::AllowInsecureRepositories=true -o Acquire::Check-Valid-Until=false update \&\&|g' Dockerfile
-          # bullseye-updates exists in the pinned snapshot but only as Packages
-          # and Packages.xz; there is no Packages.gz.  If apt asks for the .gz
-          # variant the whole update aborts with exit 100, which is what was
-          # happening.  The suite is optional (accumulated fixes only) and the
-          # two suites that remain both publish .gz, so drop it.
+          # 1. bullseye-updates exists in the pinned snapshot but publishes only
+          #    Packages and Packages.xz - no Packages.gz.  When apt asks for the
+          #    .gz variant the whole update aborts with exit 100, which is what
+          #    every previous run hit.  bullseye and bullseye-security both
+          #    publish .gz, and the updates suite is optional.
           sed -i '/bullseye-updates/d' Dockerfile
-          grep -n 'snapshot.debian.org' Dockerfile | head -5
+          # 2. Keep the signature policy relaxed: the snapshot InRelease is
+          #    signed by a historical archive key that the base image's keyring
+          #    can treat as unknown.  The pinned snapshot date is what provides
+          #    reproducibility; packages stay checksum-verified.
+          sed -i 's|apt-get update &&|apt-get -o Acquire::AllowInsecureRepositories=true -o Acquire::Check-Valid-Until=false update \&\&|g' Dockerfile
           sed -i 's|apt-get install -y --no-install-recommends|apt-get install -y --allow-unauthenticated --no-install-recommends|g' Dockerfile
-          echo "--- patched apt lines ---"
-          grep -nE "apt-get" Dockerfile
+          echo "--- sources and apt lines after patching ---"
+          grep -nE "snapshot.debian.org|apt-get" Dockerfile
 
-      - name: Diagnose apt directly (prints the real apt error)
-        run: |
-          set +e
-          BASE=$(grep -m1 "debian:bullseye-slim@" Dockerfile 2>/dev/null || true)
-          if [ -z "$BASE" ]; then
-            BASE=$(grep -m1 "FROM --platform=linux/amd64 debian" toolchain/Dockerfile | awk '{print $3}')
-          fi
-          echo "base image: $BASE"
-          docker run --rm --platform=linux/amd64 "$BASE" bash -c '
-            set -x
-            printf "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260831T235959Z/ bullseye main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20260831T235959Z/ bullseye-security main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260831T235959Z/ bullseye-updates main\n" > /etc/apt/sources.list
-            cat /etc/apt/sources.list
-            dpkg --add-architecture i386
-            apt-get -o Acquire::AllowInsecureRepositories=true -o Acquire::Check-Valid-Until=false update
-            echo "=== update rc=$? ==="
-            apt-get install -y --allow-unauthenticated --no-install-recommends libc6:i386
-            echo "=== install rc=$? ==="
-          ' 2>&1 | tee /tmp/apt-diag.log | tail -80
-          rc=${PIPESTATUS[0]}
-          # Surface the interesting lines as annotations: the check-run API is
-          # world-readable, so a plain https call can read these back.
-          grep -iE "^E:|^Err:|Failed to fetch|Unable to locate|NO_PUBKEY|not signed|Some index files" /tmp/apt-diag.log             | head -15 | while IFS= read -r line; do
-                echo "::error file=toolchain/Dockerfile::$line"
-              done
-          exit 0
-
-      - name: Build toolchain image
-        if: steps.cache.outputs.cache-hit != 'true'
+      - name: Build the QNX toolchain image
         working-directory: toolchain
         run: |
           set -o pipefail
@@ -121,73 +77,32 @@ jobs:
             --build-arg BASE=base-8.5 \
             -t "$IMG" . 2>&1 | tee /tmp/toolchain-build.log
           docker image ls
-          docker save "$IMG" -o /tmp/toolchain-image.tar
-          ls -lh /tmp/toolchain-image.tar
+          df -h /
 
-      - name: Load cached toolchain image
-        if: steps.cache.outputs.cache-hit == 'true'
+      - name: Smoke-test the cross compiler
         run: |
-          docker load -i /tmp/toolchain-image.tar
-          docker image ls
-
-      - name: Smoke-test the compiler
-        run: |
-          set -o pipefail
           docker run --rm --platform=linux/amd64 "$IMG" bash -c '
             arm-unknown-nto-qnx6.5.0eabi-gcc --version | head -1
             arm-unknown-nto-qnx6.5.0eabi-g++ --version | head -1
-          ' 2>&1 | tee -a /tmp/toolchain-build.log
-
-
-      - name: Upload toolchain log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolchain-build-log
-          path: /tmp/toolchain-build.log
-          if-no-files-found: ignore
-
-  build:
-    needs: toolchain
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Free disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
-          docker system prune -af || true
-          df -h /
-
-      - name: Restore toolchain image cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/toolchain-image.tar
-          key: qnx-toolchain-${{ env.TOOLCHAIN_TAG }}-${{ env.TOOLCHAIN_SPEC }}-v4
-
-      - name: Load toolchain image
-        run: |
-          docker load -i /tmp/toolchain-image.tar
-          docker image ls
-
-      - name: Checkout this repository
-        uses: actions/checkout@v5
+          '
 
       - name: Build libcarplay_hook.so
+        working-directory: src
         run: |
           set -o pipefail
-          chmod +x scripts/build_hook.sh scripts/build_hook_common.sh
+          chmod +x scripts/build_hook.sh scripts/build_hook_common.sh || true
           ./scripts/build_hook.sh 2>&1 | tee /tmp/hook-build.log
 
       - name: Show what was built
         if: always()
+        working-directory: src
         run: |
           ls -l build/unprotected/ 2>/dev/null || echo "(no output dir)"
           file build/unprotected/libcarplay_hook.so 2>/dev/null || true
           df -h /
 
       - name: Verify the 3-argument interposer is present
+        working-directory: src
         run: |
           SO=build/unprotected/libcarplay_hook.so
           test -f "$SO" || { echo "ERROR: $SO was not produced"; exit 1; }
@@ -201,12 +116,14 @@ jobs:
             if grep -q " T $sym\$" /tmp/symbols.txt; then
               echo "  OK      $sym"
             else
+              echo "::error::missing exported symbol $sym"
               echo "  MISSING $sym"
               exit 1
             fi
           done
 
       - name: SHA-256
+        working-directory: src
         run: |
           cd build/unprotected
           sha256sum libcarplay_hook.so | tee libcarplay_hook.so.sha256
@@ -217,14 +134,27 @@ jobs:
         with:
           name: libcarplay_hook-cn-k1004
           path: |
-            build/unprotected/libcarplay_hook.so
-            build/unprotected/libcarplay_hook.so.sha256
+            src/build/unprotected/libcarplay_hook.so
+            src/build/unprotected/libcarplay_hook.so.sha256
           if-no-files-found: error
 
-      - name: Upload hook build log
+      - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hook-build-log
-          path: /tmp/hook-build.log
+          name: build-logs
+          path: |
+            /tmp/toolchain-build.log
+            /tmp/hook-build.log
           if-no-files-found: ignore
+
+      - name: Surface the failing lines as annotations
+        if: failure()
+        run: |
+          for f in /tmp/toolchain-build.log /tmp/hook-build.log; do
+            [ -f "$f" ] || continue
+            grep -iE "^E: |^Err:|Failed to fetch|Unable to locate|NO_PUBKEY|error:|Error [0-9]|undefined reference" "$f" \
+              | tail -12 | while IFS= read -r line; do
+                  echo "::error file=build::$line"
+                done
+          done
