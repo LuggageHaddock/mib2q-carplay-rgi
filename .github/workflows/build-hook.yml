@@ -1,0 +1,161 @@
+name: Build QNX hook
+
+# Compiles libcarplay_hook.so for QNX 6.5 armle-v7 on a native x86_64 runner.
+#
+# One job on purpose: the QNX toolchain image is 4-6 GB, and shipping it
+# between jobs means docker save + actions/cache, where the cache cap is 10 GB
+# per repository and docker save writes an uncompressed tar. Building the
+# toolchain and the hook in the same job sidesteps both.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'hook/**'
+      - 'scripts/**'
+      - 'apac_decoder/**'
+      - '.github/workflows/build-hook.yml'
+
+env:
+  TOOLCHAIN_REPO: luka-dev/qnx65-armv7-toolchain
+  TOOLCHAIN_TAG: gcc4.9.4+gas2.19-gcc8.5+gas2.38-go1.26.4-rust2026-07-21
+  QNX_TOOLCHAIN_VARIANT: "8.5"
+  IMG: qnx65-armv7-toolchain:8.5
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/share/swift /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean || true
+          docker system prune -af --volumes || true
+          df -h /
+
+      - name: Checkout toolchain
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.TOOLCHAIN_REPO }}
+          ref: ${{ env.TOOLCHAIN_TAG }}
+          path: toolchain
+
+      - name: Checkout this repository
+        uses: actions/checkout@v5
+        with:
+          path: src
+
+      - name: Point the toolchain Dockerfile at the Debian archive
+        working-directory: toolchain
+        run: |
+          python3 "$GITHUB_WORKSPACE/src/scripts/ci/patch_toolchain_dockerfile.py" Dockerfile
+          echo "--- sources.list the image will use ---"
+          sed -n '/CI patch: Debian 11 archive/,/end CI patch/p' Dockerfile
+
+      - name: Build the QNX toolchain image
+        working-directory: toolchain
+        run: |
+          set -o pipefail
+          docker build --platform=linux/amd64 --progress=plain \
+            --target base-env \
+            --build-arg BASE=base-8.5 \
+            -t "$IMG" . 2>&1 | tee /tmp/toolchain-build.log
+          docker image ls
+          df -h /
+
+      - name: Smoke-test the cross compiler
+        run: |
+          docker run --rm --platform=linux/amd64 "$IMG" bash -c '
+            arm-unknown-nto-qnx6.5.0eabi-gcc --version | head -1
+            arm-unknown-nto-qnx6.5.0eabi-g++ --version | head -1
+          '
+
+      - name: Build libcarplay_hook.so
+        working-directory: src
+        run: |
+          set -o pipefail
+          chmod +x scripts/build_hook.sh scripts/build_hook_common.sh || true
+          # HOOK_WIRELESS=1 matches the release this hook replaces: the card's
+          # build_info.txt says audio=yes wireless=yes, and a hook built without
+          # the wireless module would silently drop wireless CarPlay.  It also
+          # makes build_hook_common.sh vendor opus and the pairing module, which
+          # is why the Docker image needs curl and make.
+          HOOK_WIRELESS=1 ./scripts/build_hook.sh 2>&1 | tee /tmp/hook-build.log
+
+      - name: Show what was built
+        if: always()
+        working-directory: src
+        run: |
+          ls -l build/unprotected/ 2>/dev/null || echo "(no output dir)"
+          file build/unprotected/libcarplay_hook.so 2>/dev/null || true
+          df -h /
+
+      - name: Verify the 3-argument interposer is present
+        working-directory: src
+        run: |
+          SO=build/unprotected/libcarplay_hook.so
+          test -f "$SO" || { echo "ERROR: $SO was not produced"; exit 1; }
+          test -f build/unprotected/libcarplay_apac.so || { echo "ERROR: libcarplay_apac.so was not produced"; exit 1; }
+          echo "=== createMetadata symbols in the built hook ==="
+          # readelf, not nm: the host binutils is x86-only and the target is ARM.
+          readelf -Ws --dyn-syms "$SO" | awk '$7 != "UND" { print $8 }' | sort -u > /tmp/symbols.txt
+          grep -i createMetadata /tmp/symbols.txt || true
+          echo
+          for sym in \
+            _ZN3dio11CQNXSoundIFINS_18SingleThreadPolicyEE14createMetadataEjjj \
+            _ZN3dio11CQNXSoundIFINS_16ObjectLockPolicyILNS_6CMutex10en_mutex_tE2ELNS_14en_lock_type_tE0EEEE14createMetadataEjjj
+          do
+            if grep -qx "$sym" /tmp/symbols.txt; then
+              echo "  OK      $sym"
+            else
+              echo "::error::missing exported symbol $sym"
+              echo "  MISSING $sym"
+              exit 1
+            fi
+          done
+
+      - name: SHA-256
+        working-directory: src
+        run: |
+          cd build/unprotected
+          sha256sum libcarplay_hook.so > libcarplay_hook.so.sha256
+          sha256sum libcarplay_apac.so >> libcarplay_hook.so.sha256
+          cat libcarplay_hook.so.sha256
+
+      - name: Upload hook
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cn-k1004-hook
+          path: |
+            src/build/unprotected/libcarplay_hook.so
+            src/build/unprotected/libcarplay_apac.so
+            src/build/unprotected/libcarplay_hook.so.sha256
+          if-no-files-found: error
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            /tmp/toolchain-build.log
+            /tmp/hook-build.log
+          if-no-files-found: ignore
+
+      - name: Surface the failing lines as annotations
+        if: failure()
+        run: |
+          for f in /tmp/toolchain-build.log /tmp/hook-build.log; do
+            [ -f "$f" ] || continue
+            echo "===== $f (last 40 lines) ====="
+            tail -40 "$f" || true
+            grep -nE "^E: |^Err:|Failed to fetch|404 Not Found|Unable to locate|NO_PUBKEY|gpg: |error:|Error [0-9]|undefined reference|ERROR:" "$f" \
+              | tail -20 | while IFS= read -r line; do
+                  echo "::error file=build::$line"
+                done
+          done
