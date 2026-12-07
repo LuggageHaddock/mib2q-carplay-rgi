@@ -74,6 +74,13 @@ jobs:
           # are checksum-verified, so relaxing only the signature policy is safe
           # here; the pinned snapshot date is what provides reproducibility.
           sed -i 's|apt-get update &&|apt-get -o Acquire::AllowInsecureRepositories=true -o Acquire::Check-Valid-Until=false update \&\&|g' Dockerfile
+          # bullseye-updates exists in the pinned snapshot but only as Packages
+          # and Packages.xz; there is no Packages.gz.  If apt asks for the .gz
+          # variant the whole update aborts with exit 100, which is what was
+          # happening.  The suite is optional (accumulated fixes only) and the
+          # two suites that remain both publish .gz, so drop it.
+          sed -i '/bullseye-updates/d' Dockerfile
+          grep -n 'snapshot.debian.org' Dockerfile | head -5
           sed -i 's|apt-get install -y --no-install-recommends|apt-get install -y --allow-unauthenticated --no-install-recommends|g' Dockerfile
           echo "--- patched apt lines ---"
           grep -nE "apt-get" Dockerfile
