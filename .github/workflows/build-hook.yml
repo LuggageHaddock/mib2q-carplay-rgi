@@ -49,24 +49,12 @@ jobs:
         with:
           path: src
 
-      - name: Patch the toolchain Dockerfile for the pinned snapshot
+      - name: Point the toolchain Dockerfile at the Debian archive
         working-directory: toolchain
         run: |
-          set -e
-          # 1. bullseye-updates exists in the pinned snapshot but publishes only
-          #    Packages and Packages.xz - no Packages.gz.  When apt asks for the
-          #    .gz variant the whole update aborts with exit 100, which is what
-          #    every previous run hit.  bullseye and bullseye-security both
-          #    publish .gz, and the updates suite is optional.
-          sed -i '/bullseye-updates/d' Dockerfile
-          # 2. Keep the signature policy relaxed: the snapshot InRelease is
-          #    signed by a historical archive key that the base image's keyring
-          #    can treat as unknown.  The pinned snapshot date is what provides
-          #    reproducibility; packages stay checksum-verified.
-          sed -i 's|apt-get update &&|apt-get -o Acquire::AllowInsecureRepositories=true -o Acquire::Check-Valid-Until=false update \&\&|g' Dockerfile
-          sed -i 's|apt-get install -y --no-install-recommends|apt-get install -y --allow-unauthenticated --no-install-recommends|g' Dockerfile
-          echo "--- sources and apt lines after patching ---"
-          grep -nE "snapshot.debian.org|apt-get" Dockerfile
+          python3 "$GITHUB_WORKSPACE/src/scripts/ci/patch_toolchain_dockerfile.py" Dockerfile
+          echo "--- sources.list the image will use ---"
+          sed -n '/CI patch: Debian 11 archive/,/end CI patch/p' Dockerfile
 
       - name: Build the QNX toolchain image
         working-directory: toolchain
@@ -153,8 +141,10 @@ jobs:
         run: |
           for f in /tmp/toolchain-build.log /tmp/hook-build.log; do
             [ -f "$f" ] || continue
-            grep -iE "^E: |^Err:|Failed to fetch|Unable to locate|NO_PUBKEY|error:|Error [0-9]|undefined reference" "$f" \
-              | tail -12 | while IFS= read -r line; do
+            echo "===== $f (last 40 lines) ====="
+            tail -40 "$f" || true
+            grep -nE "^E: |^Err:|Failed to fetch|404 Not Found|Unable to locate|NO_PUBKEY|gpg: |error:|Error [0-9]|undefined reference|ERROR:" "$f" \
+              | tail -20 | while IFS= read -r line; do
                   echo "::error file=build::$line"
                 done
           done
